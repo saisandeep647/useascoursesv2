@@ -10,6 +10,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const adminLoginEmailInput = document.getElementById('adminLoginEmailInput');
     const adminLoginPasswordInput = document.getElementById('adminLoginPasswordInput');
     const adminLoginError = document.getElementById('adminLoginError');
+    const adminFirstRunNotice = document.getElementById('adminFirstRunNotice');
+    const adminLoginSubmitBtn = document.getElementById('adminLoginSubmitBtn');
     const adminMainContent = document.getElementById('adminMainContent');
     const adminLogoutBtn = document.getElementById('adminLogoutBtn');
 
@@ -57,6 +59,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const courseCategoryInput = document.getElementById('courseCategoryInput');
     const courseLevelInput = document.getElementById('courseLevelInput');
     const courseThumbInput = document.getElementById('courseThumbInput');
+    const courseThumbFileInput = document.getElementById('courseThumbFileInput');
     const courseDescInput = document.getElementById('courseDescInput');
     const courseIsTopInput = document.getElementById('courseIsTopInput');
     const courseIsScrollingInput = document.getElementById('courseIsScrollingInput');
@@ -88,6 +91,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const videoPreviewWrap = document.getElementById('videoPreviewWrap');
     const previewIframe = document.getElementById('previewIframe');
     const lessonsTableContainer = document.getElementById('lessonsTableContainer');
+    const adminLessonsTotalBadge = document.getElementById('adminLessonsTotalBadge');
+    const adminLessonSearchInput = document.getElementById('adminLessonSearchInput');
+    const adminLessonJumpInput = document.getElementById('adminLessonJumpInput');
+    const bulkVideoFileInput = document.getElementById('bulkVideoFileInput');
+    const bulkVideoTextInput = document.getElementById('bulkVideoTextInput');
+    const bulkImportStatus = document.getElementById('bulkImportStatus');
+    const bulkImportBtn = document.getElementById('bulkImportBtn');
 
     // Toast Container
     const toastContainer = document.getElementById('toastContainer');
@@ -96,33 +106,105 @@ document.addEventListener('DOMContentLoaded', () => {
     let activeManagingCourseId = null;
     let regSearchQuery = '';
     let tempAdminPhotoData = '';
+    let adminRequiresClaim = false;
+    let adminLessonVirtualizer = null;
+    let adminFilteredLessons = [];
+    let pendingBulkFile = null;
 
     // Initialize Admin Console
     initAdminAuth();
     initAdmin();
 
+    async function refreshAdminAuthStatus() {
+        try {
+            const resp = await fetch('/api/admin/status', { cache: 'no-store' });
+            if (!resp.ok) return;
+            const status = await resp.json();
+            adminRequiresClaim = Boolean(!status.passwordConfigured && !status.claimed);
+
+            if (adminFirstRunNotice) {
+                adminFirstRunNotice.style.display = adminRequiresClaim ? 'block' : 'none';
+            }
+            if (adminLoginEmailInput && !adminLoginEmailInput.value && status.defaultEmail) {
+                adminLoginEmailInput.value = status.defaultEmail;
+            }
+            if (adminLoginPasswordInput) {
+                adminLoginPasswordInput.placeholder = adminRequiresClaim
+                    ? 'Create admin password (min 6 characters)'
+                    : 'Enter admin password';
+            }
+            if (adminLoginSubmitBtn) {
+                adminLoginSubmitBtn.innerHTML = adminRequiresClaim
+                    ? '<i class="fa-solid fa-shield-halved"></i> Set Password & Unlock Console'
+                    : '<i class="fa-solid fa-right-to-bracket"></i> Unlock Admin Console';
+            }
+        } catch (err) {}
+    }
+
     function initAdminAuth() {
         checkAdminSession();
+        refreshAdminAuthStatus();
 
         if (adminLoginForm) {
-            adminLoginForm.addEventListener('submit', (e) => {
+            adminLoginForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
                 if (adminLoginError) adminLoginError.style.display = 'none';
 
-                const emailOrName = adminLoginEmailInput.value.trim();
-                const password = adminLoginPasswordInput.value;
+                const emailOrName = adminLoginEmailInput ? adminLoginEmailInput.value.trim() : '';
+                const password = adminLoginPasswordInput ? adminLoginPasswordInput.value : '';
 
-                const result = window.UseasStore.verifyAdminLogin(emailOrName, password);
-                if (result.success) {
-                    adminLoginForm.reset();
-                    checkAdminSession();
-                    renderAdminDashboard();
-                    renderAdminRegistrations();
-                    showToast('Welcome to the Admin Console!', 'success');
-                } else {
+                if (adminRequiresClaim && password.length < 6) {
                     if (adminLoginError) {
-                        adminLoginError.textContent = result.error;
+                        adminLoginError.textContent = 'Please choose an admin password with at least 6 characters.';
                         adminLoginError.style.display = 'block';
+                    }
+                    return;
+                }
+
+                if (adminLoginSubmitBtn) {
+                    adminLoginSubmitBtn.disabled = true;
+                    adminLoginSubmitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Verifying...';
+                }
+
+                try {
+                    const endpoint = adminRequiresClaim ? '/api/admin/claim' : '/api/admin/login';
+                    const resp = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ identifier: emailOrName, password })
+                    });
+                    const data = await resp.json().catch(() => ({}));
+
+                    if (resp.ok && data.success && data.token) {
+                        adminRequiresClaim = false;
+                        if (adminFirstRunNotice) adminFirstRunNotice.style.display = 'none';
+                        window.UseasStore.setAdminToken(data.token);
+                        if (data.profile) {
+                            window.UseasStore.updateAdminProfile(data.profile);
+                        }
+                        adminLoginForm.reset();
+                        checkAdminSession();
+                        renderAdminDashboard();
+                        renderAdminRegistrations();
+                        showToast('Welcome to the Admin Console!', 'success');
+                    } else {
+                        if (adminLoginError) {
+                            adminLoginError.textContent = data.error || 'Invalid administrator credentials.';
+                            adminLoginError.style.display = 'block';
+                        }
+                        await refreshAdminAuthStatus();
+                    }
+                } catch (err) {
+                    if (adminLoginError) {
+                        adminLoginError.textContent = 'Unable to reach authentication server.';
+                        adminLoginError.style.display = 'block';
+                    }
+                } finally {
+                    if (adminLoginSubmitBtn) {
+                        adminLoginSubmitBtn.disabled = false;
+                        adminLoginSubmitBtn.innerHTML = adminRequiresClaim
+                            ? '<i class="fa-solid fa-shield-halved"></i> Set Password & Unlock Console'
+                            : '<i class="fa-solid fa-right-to-bracket"></i> Unlock Admin Console';
                     }
                 }
             });
@@ -130,8 +212,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (adminLogoutBtn) {
             adminLogoutBtn.addEventListener('click', () => {
+                const token = window.UseasStore.getAdminToken();
+                if (token) {
+                    fetch('/api/admin/logout', {
+                        method: 'POST',
+                        headers: { 'Authorization': 'Bearer ' + token }
+                    }).catch(() => {});
+                }
                 window.UseasStore.logoutAdmin();
                 checkAdminSession();
+                refreshAdminAuthStatus();
                 showToast('Admin session locked.', 'info');
             });
         }
@@ -380,16 +470,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (adminPhotoFileInput) {
-            adminPhotoFileInput.addEventListener('change', (e) => {
+            adminPhotoFileInput.addEventListener('change', async (e) => {
                 const file = e.target.files[0];
                 if (!file) return;
-                const reader = new FileReader();
-                reader.onload = (ev) => {
-                    tempAdminPhotoData = ev.target.result;
+                try {
+                    if (window.UseasUtils && typeof window.UseasUtils.compressImageFile === 'function') {
+                        tempAdminPhotoData = await window.UseasUtils.compressImageFile(file, 320, 320, 0.85);
+                    } else {
+                        tempAdminPhotoData = await new Promise((resolve, reject) => {
+                            const reader = new FileReader();
+                            reader.onload = (ev) => resolve(ev.target.result);
+                            reader.onerror = () => reject(new Error('Read failed'));
+                            reader.readAsDataURL(file);
+                        });
+                    }
                     adminPhotoUrlInput.value = '';
                     updatePhotoPreview(tempAdminPhotoData, adminNameSettingInput.value);
-                };
-                reader.readAsDataURL(file);
+                    showToast('Profile photo compressed and ready to save.', 'info');
+                } catch (err) {
+                    showToast('Could not read the selected image file.', 'danger');
+                }
             });
         }
 
@@ -411,7 +511,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (adminSettingsForm) {
-            adminSettingsForm.addEventListener('submit', (e) => {
+            adminSettingsForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
                 const newEmail = adminEmailSettingInput.value.trim();
                 const newName = adminNameSettingInput.value.trim();
@@ -424,8 +524,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 if (newPass || confirmPass) {
-                    if (newPass.length < 4) {
-                        showToast('Password must be at least 4 characters long.', 'danger');
+                    if (newPass.length < 6) {
+                        showToast('Password must be at least 6 characters long.', 'danger');
                         return;
                     }
                     if (newPass !== confirmPass) {
@@ -434,10 +534,44 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 }
 
+                const token = window.UseasStore.getAdminToken();
+                try {
+                    const resp = await fetch('/api/admin/profile', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': 'Bearer ' + token
+                        },
+                        body: JSON.stringify({
+                            email: newEmail,
+                            name: newName,
+                            password: newPass || undefined,
+                            photo: tempAdminPhotoData
+                        })
+                    });
+
+                    if (resp.status === 401) {
+                        window.UseasStore.logoutAdmin();
+                        closeSettings();
+                        checkAdminSession();
+                        refreshAdminAuthStatus();
+                        showToast('Admin session expired. Please sign in again.', 'danger');
+                        return;
+                    }
+
+                    const data = await resp.json().catch(() => ({}));
+                    if (!resp.ok || !data.success) {
+                        showToast(data.error || 'Could not update admin settings.', 'danger');
+                        return;
+                    }
+                } catch (err) {
+                    showToast('Unable to save admin settings to server.', 'danger');
+                    return;
+                }
+
                 window.UseasStore.updateAdminProfile({
                     email: newEmail,
                     name: newName,
-                    password: newPass || undefined,
                     photo: tempAdminPhotoData
                 });
 
@@ -511,6 +645,83 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (previewBtn) {
             previewBtn.addEventListener('click', handleVideoPreview);
+        }
+
+        if (courseThumbFileInput) {
+            courseThumbFileInput.addEventListener('change', async (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (!file) return;
+                try {
+                    const compressed = (window.UseasUtils && typeof window.UseasUtils.compressImageFile === 'function')
+                        ? await window.UseasUtils.compressImageFile(file, 960, 540, 0.82)
+                        : await new Promise((resolve, reject) => {
+                            const r = new FileReader();
+                            r.onload = (ev) => resolve(ev.target.result);
+                            r.onerror = () => reject(new Error('Read failed'));
+                            r.readAsDataURL(file);
+                        });
+                    if (courseThumbInput) courseThumbInput.value = compressed;
+                    showToast('Thumbnail image compressed & attached!', 'success');
+                } catch (err) {
+                    showToast('Could not process selected thumbnail image.', 'danger');
+                } finally {
+                    courseThumbFileInput.value = '';
+                }
+            });
+        }
+
+        if (adminLessonSearchInput) {
+            adminLessonSearchInput.addEventListener('input', () => {
+                if (!activeManagingCourseId) return;
+                const course = window.UseasStore.getCourseById(activeManagingCourseId);
+                if (course) renderLessonsTable(course);
+            });
+        }
+
+        if (adminLessonJumpInput) {
+            const jumpAdminStep = () => {
+                const raw = parseInt(adminLessonJumpInput.value, 10);
+                if (!raw || raw < 1 || adminFilteredLessons.length === 0) return;
+                const targetPos = adminFilteredLessons.findIndex(item => (item.originalIndex + 1) === raw);
+                const idx = targetPos >= 0 ? targetPos : Math.min(raw - 1, adminFilteredLessons.length - 1);
+                if (adminLessonVirtualizer) adminLessonVirtualizer.scrollToIndex(idx);
+            };
+            adminLessonJumpInput.addEventListener('change', jumpAdminStep);
+            adminLessonJumpInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    jumpAdminStep();
+                }
+            });
+        }
+
+        if (bulkVideoFileInput) {
+            bulkVideoFileInput.addEventListener('change', async (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (!file) return;
+                pendingBulkFile = file;
+                const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+                if (file.size <= 200 * 1024) {
+                    try {
+                        const text = await file.text();
+                        if (bulkVideoTextInput) bulkVideoTextInput.value = text;
+                        if (bulkImportStatus) {
+                            bulkImportStatus.textContent = `Loaded "${file.name}" (${(file.size / 1024).toFixed(1)} KB). Click "Import Videos to Course".`;
+                        }
+                    } catch (err) {
+                        showToast('Could not read uploaded file.', 'danger');
+                    }
+                } else {
+                    if (bulkVideoTextInput) bulkVideoTextInput.value = '';
+                    if (bulkImportStatus) {
+                        bulkImportStatus.textContent = `Heavy file ready: "${file.name}" (${sizeMb} MB). Click "Import Videos to Course" to stream-import smoothly.`;
+                    }
+                }
+            });
+        }
+
+        if (bulkImportBtn) {
+            bulkImportBtn.addEventListener('click', handleBulkVideoImport);
         }
 
         if (adminAbhyasLookupForm) {
@@ -1142,6 +1353,199 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    async function parseBulkVideosStream(rawText, fileObj) {
+        const parsed = [];
+        const extractId = (val) => window.UseasStore ? window.UseasStore.extractYoutubeId(val) : '';
+
+        const processChunkLines = (lines, baseOffset) => {
+            for (let i = 0; i < lines.length; i++) {
+                const rawLine = lines[i].trim();
+                if (!rawLine) continue;
+                let title = '';
+                let url = '';
+                let duration = '10 mins';
+
+                if (rawLine.includes('|')) {
+                    const parts = rawLine.split('|');
+                    title = (parts[0] || '').trim();
+                    url = (parts[1] || '').trim();
+                    if (parts[2]) duration = parts[2].trim();
+                } else if (rawLine.includes(',')) {
+                    const parts = rawLine.split(',');
+                    if (parts.length >= 2 && /youtu|^[a-zA-Z0-9_-]{11}$/.test(parts[1].trim())) {
+                        title = parts[0].trim().replace(/^"|"$/g, '');
+                        url = parts[1].trim().replace(/^"|"$/g, '');
+                        if (parts[2]) duration = parts[2].trim().replace(/^"|"$/g, '') || '10 mins';
+                    } else if (/title/i.test(parts[0]) && /url|link|video/i.test(parts[1] || '')) {
+                        continue;
+                    } else {
+                        url = rawLine;
+                    }
+                } else {
+                    url = rawLine;
+                }
+
+                const videoId = extractId(url);
+                if (!videoId || videoId.length < 5) continue;
+                const stepNum = baseOffset + parsed.length + 1;
+                parsed.push({
+                    type: 'video',
+                    title: title || `Video Lesson ${stepNum}`,
+                    videoUrl: url,
+                    videoId,
+                    duration
+                });
+            }
+        };
+
+        const existingCount = (() => {
+            const c = window.UseasStore.getCourseById(activeManagingCourseId);
+            return c && Array.isArray(c.lessons) ? c.lessons.length : 0;
+        })();
+
+        if (fileObj && (!rawText || !rawText.trim())) {
+            const fileName = (fileObj.name || '').toLowerCase();
+            if (fileName.endsWith('.json')) {
+                const jsonText = await fileObj.text();
+                const arr = JSON.parse(jsonText);
+                if (Array.isArray(arr)) {
+                    for (let i = 0; i < arr.length; i++) {
+                        const item = arr[i];
+                        if (!item) continue;
+                        const url = typeof item === 'string' ? item : (item.videoUrl || item.url || item.videoId || '');
+                        const videoId = extractId(url);
+                        if (!videoId) continue;
+                        parsed.push({
+                            type: 'video',
+                            title: (typeof item === 'object' && item.title) ? String(item.title).trim() : `Video Lesson ${existingCount + parsed.length + 1}`,
+                            videoUrl: url,
+                            videoId,
+                            duration: (typeof item === 'object' && item.duration) ? String(item.duration).trim() : '10 mins',
+                            description: (typeof item === 'object' && item.description) ? String(item.description) : ''
+                        });
+                        if (i > 0 && i % 10000 === 0) {
+                            if (bulkImportStatus) bulkImportStatus.textContent = `Parsing JSON: ${parsed.length.toLocaleString()} videos...`;
+                            await new Promise(r => setTimeout(r, 0));
+                        }
+                    }
+                    return parsed;
+                }
+            }
+
+            // Stream file in 2MB slices so up to 1M+ rows never freeze UI
+            const SLICE_SIZE = 2 * 1024 * 1024;
+            let offset = 0;
+            let leftover = '';
+            while (offset < fileObj.size) {
+                const slice = fileObj.slice(offset, offset + SLICE_SIZE);
+                const chunkText = leftover + await slice.text();
+                const isLast = (offset + SLICE_SIZE) >= fileObj.size;
+                const lines = chunkText.split(/\r?\n/);
+                leftover = isLast ? '' : (lines.pop() || '');
+                processChunkLines(lines, existingCount);
+                offset += SLICE_SIZE;
+                if (bulkImportStatus) {
+                    const pct = Math.min(99, Math.round((offset / fileObj.size) * 100));
+                    bulkImportStatus.textContent = `Streaming playlist (${pct}%): ${parsed.length.toLocaleString()} videos parsed...`;
+                }
+                await new Promise(r => setTimeout(r, 0));
+            }
+            if (leftover.trim()) {
+                processChunkLines([leftover], existingCount);
+            }
+            return parsed;
+        }
+
+        const trimmed = (rawText || '').trim();
+        if (!trimmed) return [];
+
+        if (trimmed.startsWith('[')) {
+            try {
+                const arr = JSON.parse(trimmed);
+                if (Array.isArray(arr)) {
+                    for (let i = 0; i < arr.length; i++) {
+                        const item = arr[i];
+                        if (!item) continue;
+                        const url = typeof item === 'string' ? item : (item.videoUrl || item.url || item.videoId || '');
+                        const videoId = extractId(url);
+                        if (!videoId) continue;
+                        parsed.push({
+                            type: 'video',
+                            title: (typeof item === 'object' && item.title) ? String(item.title).trim() : `Video Lesson ${existingCount + parsed.length + 1}`,
+                            videoUrl: url,
+                            videoId,
+                            duration: (typeof item === 'object' && item.duration) ? String(item.duration).trim() : '10 mins'
+                        });
+                    }
+                    return parsed;
+                }
+            } catch (e) {}
+        }
+
+        const allLines = trimmed.split(/\r?\n/);
+        const CHUNK = 10000;
+        for (let i = 0; i < allLines.length; i += CHUNK) {
+            processChunkLines(allLines.slice(i, i + CHUNK), existingCount);
+            if (i + CHUNK < allLines.length) {
+                if (bulkImportStatus) bulkImportStatus.textContent = `Parsed ${parsed.length.toLocaleString()} videos...`;
+                await new Promise(r => setTimeout(r, 0));
+            }
+        }
+        return parsed;
+    }
+
+    async function handleBulkVideoImport() {
+        if (!activeManagingCourseId || !window.UseasStore) return;
+        const rawText = bulkVideoTextInput ? bulkVideoTextInput.value : '';
+        if (!pendingBulkFile && (!rawText || !rawText.trim())) {
+            showToast('Paste YouTube URLs or upload a .txt / .csv / .json file first.', 'warning');
+            return;
+        }
+
+        if (bulkImportBtn) {
+            bulkImportBtn.disabled = true;
+            bulkImportBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Importing...';
+        }
+
+        try {
+            const batch = await parseBulkVideosStream(rawText, pendingBulkFile);
+            if (!batch || batch.length === 0) {
+                showToast('No valid YouTube URLs or Video IDs found to import.', 'danger');
+                if (bulkImportStatus) bulkImportStatus.textContent = 'No valid YouTube entries found.';
+                return;
+            }
+
+            if (bulkImportStatus) {
+                bulkImportStatus.textContent = `Saving ${batch.length.toLocaleString()} videos to storage...`;
+            }
+            await new Promise(r => setTimeout(r, 0));
+
+            const added = window.UseasStore.saveLessonsBatch(activeManagingCourseId, batch);
+            pendingBulkFile = null;
+            if (bulkVideoFileInput) bulkVideoFileInput.value = '';
+            if (bulkVideoTextInput) bulkVideoTextInput.value = '';
+
+            const updatedCourse = window.UseasStore.getCourseById(activeManagingCourseId);
+            if (updatedCourse) {
+                renderLessonsTable(updatedCourse, true);
+            }
+            renderAdminDashboard();
+
+            if (bulkImportStatus) {
+                bulkImportStatus.textContent = `Imported ${added.toLocaleString()} videos smoothly!`;
+            }
+            showToast(`${added.toLocaleString()} videos added to course!`, 'success');
+        } catch (err) {
+            showToast('Bulk import failed: ' + (err && err.message ? err.message : 'Invalid file format'), 'danger');
+            if (bulkImportStatus) bulkImportStatus.textContent = 'Bulk import error. Check file formatting.';
+        } finally {
+            if (bulkImportBtn) {
+                bulkImportBtn.disabled = false;
+                bulkImportBtn.innerHTML = '<i class="fa-solid fa-layer-group"></i> Import Videos to Course';
+            }
+        }
+    }
+
     function openManageVideosModal(courseId) {
         activeManagingCourseId = courseId;
         const course = window.UseasStore.getCourseById(courseId);
@@ -1156,9 +1560,20 @@ document.addEventListener('DOMContentLoaded', () => {
         setLessonType('video');
         renderQuestionsBuilder();
 
+        pendingBulkFile = null;
+        if (bulkVideoFileInput) bulkVideoFileInput.value = '';
+        if (bulkVideoTextInput) bulkVideoTextInput.value = '';
+        if (bulkImportStatus) bulkImportStatus.textContent = 'Supports large playlist files & instant virtualized scrolling.';
+        if (adminLessonSearchInput) adminLessonSearchInput.value = '';
+        if (adminLessonJumpInput) adminLessonJumpInput.value = '';
+
         if (videoPreviewWrap) videoPreviewWrap.style.display = 'none';
         if (previewIframe) previewIframe.src = '';
 
+        if (adminLessonVirtualizer) {
+            adminLessonVirtualizer.destroy();
+            adminLessonVirtualizer = null;
+        }
         renderLessonsTable(course);
         lessonsModal.classList.add('active');
         document.body.style.overflow = 'hidden';
@@ -1167,80 +1582,130 @@ document.addEventListener('DOMContentLoaded', () => {
     function closeLessonsModal() {
         lessonsModal.classList.remove('active');
         if (previewIframe) previewIframe.src = '';
+        if (adminLessonVirtualizer) {
+            adminLessonVirtualizer.destroy();
+            adminLessonVirtualizer = null;
+        }
         activeManagingCourseId = null;
+        pendingBulkFile = null;
         document.body.style.overflow = 'auto';
         renderAdminDashboard();
     }
 
-    function renderLessonsTable(course) {
+    function renderLessonsTable(course, scrollToEnd = false) {
         if (!lessonsTableContainer) return;
 
         const lessons = course.lessons || [];
+        if (adminLessonsTotalBadge) {
+            adminLessonsTotalBadge.textContent = lessons.length.toLocaleString();
+        }
 
-        if (lessons.length === 0) {
+        const query = adminLessonSearchInput ? adminLessonSearchInput.value.trim().toLowerCase() : '';
+        adminFilteredLessons = [];
+        for (let i = 0; i < lessons.length; i++) {
+            const les = lessons[i];
+            if (!les) continue;
+            if (!query ||
+                (les.title && les.title.toLowerCase().includes(query)) ||
+                (les.videoId && les.videoId.toLowerCase().includes(query)) ||
+                String(i + 1) === query) {
+                adminFilteredLessons.push({ lesson: les, originalIndex: i });
+            }
+        }
+
+        if (adminFilteredLessons.length === 0) {
+            if (adminLessonVirtualizer) {
+                adminLessonVirtualizer.destroy();
+                adminLessonVirtualizer = null;
+            }
             lessonsTableContainer.innerHTML = `
                 <div style="text-align: center; padding: 1.5rem; color: var(--text-dim); background: rgba(99,102,241,0.03); border-radius: var(--radius-md);">
-                    No content steps added to this course yet. Use the form above to add your first lesson step!
+                    ${lessons.length === 0
+                        ? 'No content steps added to this course yet. Use the form above or bulk import to add lessons!'
+                        : 'No lesson steps match your filter.'}
                 </div>
             `;
             return;
         }
 
-        lessonsTableContainer.innerHTML = `
-            <table class="custom-table" style="font-size: 0.85rem;">
-                <thead>
-                    <tr>
-                        <th>#</th>
-                        <th>Step Title</th>
-                        <th>Type</th>
-                        <th>Content / Details</th>
-                        <th>Duration</th>
-                        <th>Action</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    ${lessons.map((les, idx) => {
-                        const type = les.type || 'video';
-                        let typeBadge = '';
-                        let detailsHtml = '';
+        const esc = (window.UseasUtils && window.UseasUtils.escapeHtml)
+            ? window.UseasUtils.escapeHtml
+            : (s => String(s == null ? '' : s));
 
-                        if (type === 'video') {
-                            typeBadge = `<span style="background: rgba(2,132,199,0.12); color: var(--accent-cyan); font-weight:700; padding:0.15rem 0.5rem; border-radius:4px; font-size:0.75rem;"><i class="fa-solid fa-video"></i> Video</span>`;
-                            detailsHtml = `<code style="color: var(--primary-dark); background: rgba(99,102,241,0.1); padding: 0.15rem 0.4rem; border-radius: 4px;">ID: ${les.videoId || 'N/A'}</code>`;
-                        } else if (type === 'text') {
-                            typeBadge = `<span style="background: rgba(16,185,129,0.12); color: var(--accent-green); font-weight:700; padding:0.15rem 0.5rem; border-radius:4px; font-size:0.75rem;"><i class="fa-solid fa-file-lines"></i> Article</span>`;
-                            detailsHtml = `<span style="color: var(--text-muted); font-size:0.8rem;">Text Page (${(les.textContent || '').length} chars)</span>`;
-                        } else if (type === 'test') {
-                            const qCount = (les.examData && les.examData.questions) ? les.examData.questions.length : 0;
-                            typeBadge = `<span style="background: rgba(168,85,247,0.12); color: var(--secondary); font-weight:700; padding:0.15rem 0.5rem; border-radius:4px; font-size:0.75rem;"><i class="fa-solid fa-clipboard-check"></i> Proctored Exam</span>`;
-                            detailsHtml = `<span style="color: var(--secondary); font-weight:600; font-size:0.8rem;">${qCount} Questions (Cam/Mic Required)</span>`;
-                        }
+        let viewport = lessonsTableContainer.querySelector('.admin-lessons-viewport');
+        if (!viewport) {
+            if (adminLessonVirtualizer) {
+                adminLessonVirtualizer.destroy();
+                adminLessonVirtualizer = null;
+            }
+            lessonsTableContainer.innerHTML = '';
+            viewport = document.createElement('div');
+            viewport.className = 'admin-lessons-viewport';
+            lessonsTableContainer.appendChild(viewport);
+        }
 
-                        return `
-                            <tr>
-                                <td><strong>Step ${idx + 1}</strong></td>
-                                <td>
-                                    <strong style="color: var(--text-main);">${les.title}</strong>
-                                </td>
-                                <td>${typeBadge}</td>
-                                <td>${detailsHtml}</td>
-                                <td>${les.duration || 'N/A'}</td>
-                                <td>
-                                    <div style="display: flex; gap: 0.3rem;">
-                                        <button class="btn btn-secondary btn-sm edit-lesson-btn" data-lesson-id="${les.id}" title="Edit Lesson Step">
-                                            <i class="fa-solid fa-pen"></i>
-                                        </button>
-                                        <button class="btn btn-danger btn-sm delete-lesson-btn" data-lesson-id="${les.id}" title="Delete Lesson Step">
-                                            <i class="fa-solid fa-trash"></i>
-                                        </button>
-                                    </div>
-                                </td>
-                            </tr>
-                        `;
-                    }).join('')}
-                </tbody>
-            </table>
-        `;
+        const renderRow = (filteredIdx) => {
+            const entry = adminFilteredLessons[filteredIdx];
+            if (!entry || !entry.lesson) return '';
+            const les = entry.lesson;
+            const idx = entry.originalIndex;
+            const type = les.type || 'video';
+            let typeBadge = '';
+            let detailsHtml = '';
+
+            if (type === 'video') {
+                typeBadge = `<span style="background: rgba(2,132,199,0.12); color: var(--accent-cyan); font-weight:700; padding:0.15rem 0.5rem; border-radius:4px; font-size:0.74rem; white-space:nowrap;"><i class="fa-solid fa-video"></i> Video</span>`;
+                detailsHtml = `<code style="color: var(--primary-dark); background: rgba(99,102,241,0.1); padding: 0.15rem 0.4rem; border-radius: 4px; font-size:0.76rem;">ID: ${esc(les.videoId || 'N/A')}</code>`;
+            } else if (type === 'text') {
+                typeBadge = `<span style="background: rgba(16,185,129,0.12); color: var(--accent-green); font-weight:700; padding:0.15rem 0.5rem; border-radius:4px; font-size:0.74rem; white-space:nowrap;"><i class="fa-solid fa-file-lines"></i> Article</span>`;
+                detailsHtml = `<span style="color: var(--text-muted); font-size:0.78rem;">Text (${(les.textContent || '').length} chars)</span>`;
+            } else if (type === 'test') {
+                const qCount = (les.examData && les.examData.questions) ? les.examData.questions.length : 0;
+                typeBadge = `<span style="background: rgba(168,85,247,0.12); color: var(--secondary); font-weight:700; padding:0.15rem 0.5rem; border-radius:4px; font-size:0.74rem; white-space:nowrap;"><i class="fa-solid fa-clipboard-check"></i> Exam</span>`;
+                detailsHtml = `<span style="color: var(--secondary); font-weight:600; font-size:0.78rem;">${qCount} Questions</span>`;
+            }
+
+            return `
+                <div class="admin-lesson-vrow">
+                    <div class="admin-lesson-step">#${idx + 1}</div>
+                    <div class="admin-lesson-title-cell" title="${esc(les.title)}">${esc(les.title)}</div>
+                    <div>${typeBadge}</div>
+                    <div>${detailsHtml}</div>
+                    <div style="font-size:0.8rem; color:var(--text-muted); white-space:nowrap;">${esc(les.duration || 'N/A')}</div>
+                    <div style="display:flex; gap:0.3rem; justify-content:flex-end;">
+                        <button type="button" class="btn btn-secondary btn-sm edit-lesson-btn" data-lesson-id="${esc(les.id)}" title="Edit Lesson Step">
+                            <i class="fa-solid fa-pen"></i>
+                        </button>
+                        <button type="button" class="btn btn-danger btn-sm delete-lesson-btn" data-lesson-id="${esc(les.id)}" title="Delete Lesson Step">
+                            <i class="fa-solid fa-trash"></i>
+                        </button>
+                    </div>
+                </div>
+            `;
+        };
+
+        if (window.UseasUtils && typeof window.UseasUtils.createVirtualList === 'function') {
+            if (!adminLessonVirtualizer || !viewport.querySelector('.virtual-scroll-spacer')) {
+                if (adminLessonVirtualizer) adminLessonVirtualizer.destroy();
+                adminLessonVirtualizer = window.UseasUtils.createVirtualList({
+                    container: viewport,
+                    totalCount: adminFilteredLessons.length,
+                    rowHeight: 60,
+                    overscan: 8,
+                    renderRow
+                });
+            } else {
+                adminLessonVirtualizer.update(adminFilteredLessons.length);
+            }
+            if (scrollToEnd && adminFilteredLessons.length > 0 && adminLessonVirtualizer) {
+                adminLessonVirtualizer.scrollToIndex(adminFilteredLessons.length - 1);
+            }
+        } else {
+            let html = '';
+            const limit = Math.min(adminFilteredLessons.length, 500);
+            for (let i = 0; i < limit; i++) html += renderRow(i);
+            viewport.innerHTML = html;
+        }
     }
 
     if (lessonsTableContainer) {
@@ -1337,7 +1802,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (videoPreviewWrap) videoPreviewWrap.style.display = 'none';
 
         const updatedCourse = window.UseasStore.getCourseById(activeManagingCourseId);
-        renderLessonsTable(updatedCourse);
+        renderLessonsTable(updatedCourse, !isEditing);
         showToast(isEditing ? 'Lesson step updated!' : 'New lesson step saved to course!', 'success');
     }
 
@@ -1346,7 +1811,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const videoId = window.UseasStore.extractYoutubeId(videoUrl);
 
         if (!videoId) {
-            alert('Please enter a YouTube video URL or ID first.');
+            showToast('Please enter a YouTube video URL or ID first.', 'warning');
             return;
         }
 

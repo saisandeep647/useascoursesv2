@@ -23,6 +23,10 @@
             <h2 class="auth-title" style="font-size: 1.6rem;">Admin Portal Access</h2>
             <p class="auth-subtitle" style="margin-bottom: 1.5rem;">Sign in with administrator credentials to manage courses and students.</p>
 
+            <div id="adminFirstRunNotice" style="display: none; background: rgba(99, 102, 241, 0.08); border: 1px solid rgba(99, 102, 241, 0.25); color: #3730a3; padding: 0.7rem 0.9rem; border-radius: 12px; font-size: 0.82rem; font-weight: 600; margin-bottom: 1rem; text-align: left;">
+                <i class="fa-solid fa-shield-halved"></i> First-time setup: Choose an admin password below to claim and secure the Admin Console.
+            </div>
+
             <div id="adminLoginError" class="auth-error-box" style="display: none; text-align: left;"></div>
 
             <form id="adminLoginForm" class="auth-form" style="text-align: left;">
@@ -40,7 +44,7 @@
                     <input type="password" id="adminLoginPasswordInput" class="form-input" placeholder="Enter admin password" required>
                 </div>
 
-                <button type="submit" class="btn btn-primary" style="width: 100%; margin-top: 0.5rem;">
+                <button type="submit" id="adminLoginSubmitBtn" class="btn btn-primary" style="width: 100%; margin-top: 0.5rem;">
                     <i class="fa-solid fa-right-to-bracket"></i> Unlock Admin Console
                 </button>
             </form>
@@ -414,8 +418,14 @@
                 </div>
 
                 <div class="form-group">
-                    <label for="courseThumbInput">Thumbnail Image URL</label>
-                    <input type="url" id="courseThumbInput" class="form-control" placeholder="https://images.unsplash.com/...">
+                    <label for="courseThumbInput">Thumbnail Image URL or Upload File</label>
+                    <div style="display: flex; gap: 0.5rem; align-items: center;">
+                        <input type="text" id="courseThumbInput" class="form-control" placeholder="https://... or upload image file">
+                        <label for="courseThumbFileInput" class="btn btn-secondary btn-sm" style="cursor: pointer; margin: 0; white-space: nowrap;">
+                            <i class="fa-solid fa-upload"></i> Upload
+                        </label>
+                        <input type="file" id="courseThumbFileInput" accept="image/*" style="display: none;">
+                    </div>
                 </div>
 
                 <div class="form-group">
@@ -576,11 +586,37 @@
                 </form>
             </div>
 
-            <!-- Existing Lessons List -->
+            <!-- Bulk Video / Heavy File Importer -->
+            <div class="admin-bulk-box">
+                <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.65rem;">
+                    <strong style="font-size: 0.92rem; color: #065f46;">
+                        <i class="fa-solid fa-bolt"></i> Bulk Video Upload / Heavy File Import (1 to 1,000,000+ Videos)
+                    </strong>
+                    <label for="bulkVideoFileInput" class="btn btn-secondary btn-sm" style="cursor: pointer; margin: 0;">
+                        <i class="fa-solid fa-file-arrow-up"></i> Import .txt / .csv / .json File
+                    </label>
+                    <input type="file" id="bulkVideoFileInput" accept=".txt,.csv,.json" style="display: none;">
+                </div>
+                <textarea id="bulkVideoTextInput" class="form-control" style="min-height: 76px; font-size: 0.82rem;" placeholder="Paste multiple YouTube links or 'Title | YouTube URL' (one per line)..."></textarea>
+                <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.65rem;">
+                    <span id="bulkImportStatus" style="font-size: 0.78rem; color: var(--text-muted);">Supports large playlist files &amp; instant virtualized scrolling.</span>
+                    <button type="button" id="bulkImportBtn" class="btn btn-primary btn-sm">
+                        <i class="fa-solid fa-layer-group"></i> Import Videos to Course
+                    </button>
+                </div>
+            </div>
+
+            <!-- Existing Lessons List (Virtualized 1M+ Row Scroller) -->
             <div>
-                <h4 style="font-size: 1rem; margin-bottom: 0.75rem;">Course Lessons & Steps Sequence</h4>
+                <div class="admin-lessons-toolbar">
+                    <h4 style="font-size: 1rem; margin: 0;">Course Lessons & Steps Sequence (<span id="adminLessonsTotalBadge">0</span>)</h4>
+                    <div style="display: flex; align-items: center; gap: 0.45rem;">
+                        <input type="text" id="adminLessonSearchInput" class="sidebar-search-input" placeholder="Filter lessons..." style="width: 170px;">
+                        <input type="number" id="adminLessonJumpInput" class="sidebar-jump-input" min="1" placeholder="Go #" title="Jump to step number">
+                    </div>
+                </div>
                 <div id="lessonsTableContainer">
-                    <!-- Populated dynamically -->
+                    <!-- Populated dynamically with virtualized scrolling -->
                 </div>
             </div>
         </div>

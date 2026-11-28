@@ -408,6 +408,10 @@
                 <div class="sidebar-head">
                     <div class="sidebar-title">Course Content</div>
                     <div id="sidebarProgressCount" style="font-size: 0.8rem; color: var(--text-muted);">0 / 0 Lessons Completed</div>
+                    <div class="sidebar-search-bar">
+                        <input type="text" id="sidebarLessonSearch" class="sidebar-search-input" placeholder="Filter lessons..." aria-label="Filter lessons">
+                        <input type="number" id="sidebarLessonJump" class="sidebar-jump-input" min="1" placeholder="Go #" title="Jump to lesson number" aria-label="Jump to lesson number">
+                    </div>
                 </div>
                 <ul id="lessonsList" class="lessons-list">
                     <!-- Lessons items rendered dynamically -->

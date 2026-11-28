@@ -22,9 +22,66 @@ const DEFAULT_SITE_SETTINGS = {
 const DEFAULT_ADMIN_PROFILE = {
     email: 'ssrdevelopers@gmail.com',
     name: 'SSR Developers Admin',
-    password: 'adminpassword',
     photo: ''
 };
+
+// Lightweight IndexedDB wrapper for multi-gigabyte / 1,000,000+ lesson persistence
+const IDB_NAME = 'UseasLargeStore_v1';
+const IDB_STORE = 'kv';
+let _idbPromise = null;
+
+function openUseasIDB() {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (_idbPromise) return _idbPromise;
+    _idbPromise = new Promise((resolve) => {
+        try {
+            const req = indexedDB.open(IDB_NAME, 1);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                if (!db.objectStoreNames.contains(IDB_STORE)) {
+                    db.createObjectStore(IDB_STORE);
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+        } catch (err) {
+            resolve(null);
+        }
+    });
+    return _idbPromise;
+}
+
+async function idbGet(key) {
+    const db = await openUseasIDB();
+    if (!db) return undefined;
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(IDB_STORE, 'readonly');
+            const store = tx.objectStore(IDB_STORE);
+            const req = store.get(key);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(undefined);
+        } catch (err) {
+            resolve(undefined);
+        }
+    });
+}
+
+async function idbSet(key, value) {
+    const db = await openUseasIDB();
+    if (!db) return false;
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(IDB_STORE, 'readwrite');
+            const store = tx.objectStore(IDB_STORE);
+            const req = store.put(value, key);
+            req.onsuccess = () => resolve(true);
+            req.onerror = () => resolve(false);
+        } catch (err) {
+            resolve(false);
+        }
+    });
+}
 
 const DEFAULT_COURSES = [
     {
@@ -155,9 +212,117 @@ class StoreManager {
         this.siteSettings = { ...DEFAULT_SITE_SETTINGS };
         this.firebaseAttached = false;
         this.deletedCourseIds = new Set();
+        this._idSeq = 0;
+        this._quotaExceededKeys = new Set();
+        this._idbHydrated = false;
 
         this.initStore();
+        this.hydrateFromIndexedDB();
+        this.setupCrossTabSync();
         this.setupFirebaseSync();
+    }
+
+    generateUniqueId(prefix = 'id') {
+        this._idSeq = (this._idSeq + 1) % 1000000;
+        return `${prefix}-${Date.now()}-${this._idSeq}-${Math.random().toString(36).slice(2, 6)}`;
+    }
+
+    persistData(storageKey, data) {
+        idbSet(storageKey, data);
+        try {
+            const serialized = JSON.stringify(data);
+            localStorage.setItem(storageKey, serialized);
+            this._quotaExceededKeys.delete(storageKey);
+        } catch (e) {
+            // Large datasets (e.g. 100k–1M lessons) exceed 5MB localStorage; IndexedDB + memory remain authoritative
+            this._quotaExceededKeys.add(storageKey);
+            try {
+                localStorage.removeItem(storageKey);
+            } catch (ignore) {}
+        }
+    }
+
+    setupCrossTabSync() {
+        if (typeof window === 'undefined') return;
+        window.addEventListener('storage', (e) => {
+            if (!e.key || !e.newValue) return;
+            try {
+                if (e.key === STORAGE_KEYS.COURSES) {
+                    const parsed = JSON.parse(e.newValue);
+                    if (Array.isArray(parsed)) {
+                        this.courses = parsed.filter(c => c && typeof c === 'object' && c.id);
+                        window.dispatchEvent(new CustomEvent('courses-updated'));
+                    }
+                } else if (e.key === STORAGE_KEYS.PROGRESS) {
+                    this.progress = JSON.parse(e.newValue) || {};
+                    window.dispatchEvent(new CustomEvent('progress-updated'));
+                } else if (e.key === STORAGE_KEYS.STUDENTS) {
+                    this.students = JSON.parse(e.newValue) || [];
+                    window.dispatchEvent(new CustomEvent('student-auth-changed'));
+                } else if (e.key === STORAGE_KEYS.REGISTRATIONS) {
+                    this.registrations = JSON.parse(e.newValue) || [];
+                    window.dispatchEvent(new CustomEvent('registrations-updated'));
+                } else if (e.key === STORAGE_KEYS.SITE_SETTINGS) {
+                    this.siteSettings = { ...DEFAULT_SITE_SETTINGS, ...(JSON.parse(e.newValue) || {}) };
+                    window.dispatchEvent(new CustomEvent('site-settings-updated'));
+                }
+            } catch (err) {}
+        });
+    }
+
+    async hydrateFromIndexedDB() {
+        try {
+            const [idbCourses, idbProgress, idbStudents, idbRegs, idbSettings] = await Promise.all([
+                idbGet(STORAGE_KEYS.COURSES),
+                idbGet(STORAGE_KEYS.PROGRESS),
+                idbGet(STORAGE_KEYS.STUDENTS),
+                idbGet(STORAGE_KEYS.REGISTRATIONS),
+                idbGet(STORAGE_KEYS.SITE_SETTINGS)
+            ]);
+
+            this._idbHydrated = true;
+            let coursesChanged = false;
+            let progressChanged = false;
+            let studentsChanged = false;
+            let regsChanged = false;
+
+            if (Array.isArray(idbCourses) && idbCourses.length > 0) {
+                const valid = idbCourses.filter(c => c && typeof c === 'object' && c.id);
+                // Prefer IndexedDB when it holds more courses/lessons or localStorage exceeded quota
+                const idbLessonsTotal = valid.reduce((sum, c) => sum + (Array.isArray(c.lessons) ? c.lessons.length : 0), 0);
+                const memLessonsTotal = this.courses.reduce((sum, c) => sum + (Array.isArray(c.lessons) ? c.lessons.length : 0), 0);
+                if (this._quotaExceededKeys.has(STORAGE_KEYS.COURSES) || valid.length > this.courses.length || idbLessonsTotal > memLessonsTotal) {
+                    this.courses = valid;
+                    coursesChanged = true;
+                }
+            }
+
+            if (idbProgress && typeof idbProgress === 'object' && Object.keys(idbProgress).length > Object.keys(this.progress).length) {
+                this.progress = { ...this.progress, ...idbProgress };
+                progressChanged = true;
+            }
+
+            if (Array.isArray(idbStudents) && idbStudents.length > this.students.length) {
+                this.students = idbStudents;
+                studentsChanged = true;
+            }
+
+            if (Array.isArray(idbRegs) && idbRegs.length > this.registrations.length) {
+                this.registrations = idbRegs;
+                regsChanged = true;
+            }
+
+            if (idbSettings && typeof idbSettings === 'object') {
+                this.siteSettings = { ...DEFAULT_SITE_SETTINGS, ...idbSettings };
+            }
+
+            if (typeof window !== 'undefined') {
+                if (coursesChanged) window.dispatchEvent(new CustomEvent('courses-updated'));
+                if (progressChanged) window.dispatchEvent(new CustomEvent('progress-updated'));
+                if (studentsChanged) window.dispatchEvent(new CustomEvent('student-auth-changed'));
+                if (regsChanged) window.dispatchEvent(new CustomEvent('registrations-updated'));
+            }
+        } catch (err) {}
     }
 
     initStore() {
@@ -167,15 +332,19 @@ class StoreManager {
                 this.siteSettings = { ...DEFAULT_SITE_SETTINGS, ...JSON.parse(savedSettings) };
             } else {
                 this.siteSettings = { ...DEFAULT_SITE_SETTINGS };
-                localStorage.setItem(STORAGE_KEYS.SITE_SETTINGS, JSON.stringify(this.siteSettings));
+                this.persistData(STORAGE_KEYS.SITE_SETTINGS, this.siteSettings);
             }
 
             const savedAdmin = localStorage.getItem(STORAGE_KEYS.ADMIN_PROFILE);
             if (savedAdmin) {
-                this.adminProfile = { ...DEFAULT_ADMIN_PROFILE, ...JSON.parse(savedAdmin) };
+                const parsedAdmin = JSON.parse(savedAdmin);
+                if (parsedAdmin && typeof parsedAdmin === 'object') {
+                    delete parsedAdmin.password;
+                    this.adminProfile = { ...DEFAULT_ADMIN_PROFILE, ...parsedAdmin };
+                }
             } else {
                 this.adminProfile = { ...DEFAULT_ADMIN_PROFILE };
-                localStorage.setItem(STORAGE_KEYS.ADMIN_PROFILE, JSON.stringify(this.adminProfile));
+                this.persistData(STORAGE_KEYS.ADMIN_PROFILE, this.adminProfile);
             }
 
             const savedCourses = localStorage.getItem(STORAGE_KEYS.COURSES);
@@ -194,7 +363,7 @@ class StoreManager {
                     : [];
             } else {
                 this.courses = [...DEFAULT_COURSES];
-                localStorage.setItem(STORAGE_KEYS.COURSES, JSON.stringify(this.courses));
+                this.persistData(STORAGE_KEYS.COURSES, this.courses);
             }
 
             const savedProgress = localStorage.getItem(STORAGE_KEYS.PROGRESS);
@@ -376,36 +545,30 @@ class StoreManager {
         try {
             const saved = localStorage.getItem(STORAGE_KEYS.ADMIN_PROFILE);
             if (saved) {
-                this.adminProfile = { ...DEFAULT_ADMIN_PROFILE, ...JSON.parse(saved) };
+                const parsed = JSON.parse(saved);
+                if (parsed && typeof parsed === 'object') {
+                    delete parsed.password;
+                    this.adminProfile = { ...DEFAULT_ADMIN_PROFILE, ...parsed };
+                }
             }
         } catch (e) {}
         return { ...DEFAULT_ADMIN_PROFILE, ...(this.adminProfile || {}) };
     }
 
-    verifyAdminLogin(identifier, password) {
-        const profile = this.getAdminProfile();
-        const normId = (identifier || '').trim().toLowerCase();
-        const validEmail = (profile.email || '').trim().toLowerCase();
-        const validName = (profile.name || '').trim().toLowerCase();
+    setAdminToken(token) {
+        this._adminBearerToken = token || '';
+    }
 
-        if ((normId === validEmail || normId === validName) && password === profile.password) {
-            try {
-                sessionStorage.setItem(STORAGE_KEYS.ADMIN_SESSION, 'true');
-            } catch (e) {}
-            return { success: true, profile };
-        }
-        return { error: 'Invalid Admin Email/Name or Password.' };
+    getAdminToken() {
+        return this._adminBearerToken || '';
     }
 
     isAdminAuthenticated() {
-        try {
-            return sessionStorage.getItem(STORAGE_KEYS.ADMIN_SESSION) === 'true';
-        } catch (e) {
-            return false;
-        }
+        return Boolean(this._adminBearerToken);
     }
 
     logoutAdmin() {
+        this._adminBearerToken = '';
         try {
             sessionStorage.removeItem(STORAGE_KEYS.ADMIN_SESSION);
         } catch (e) {}
@@ -417,13 +580,10 @@ class StoreManager {
             ...current,
             email: (updates.email !== undefined && updates.email.trim() !== '') ? updates.email.trim() : current.email,
             name: (updates.name !== undefined && updates.name.trim() !== '') ? updates.name.trim() : current.name,
-            password: (updates.password && updates.password.trim() !== '') ? updates.password : current.password,
             photo: updates.photo !== undefined ? updates.photo : current.photo
         };
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.ADMIN_PROFILE, JSON.stringify(this.adminProfile));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.ADMIN_PROFILE, this.adminProfile);
 
         if (typeof window !== 'undefined' && window.UseasFirebase && typeof window.UseasFirebase.saveAdminProfileToCloud === 'function') {
             window.UseasFirebase.saveAdminProfileToCloud(this.adminProfile);
@@ -452,15 +612,17 @@ class StoreManager {
 
     // ==================== COURSE METHODS ====================
     getCourses() {
-        try {
-            const saved = localStorage.getItem(STORAGE_KEYS.COURSES);
-            if (saved !== null) {
-                const parsed = JSON.parse(saved);
-                if (Array.isArray(parsed)) {
-                    this.courses = parsed.filter(c => c && typeof c === 'object' && c.id);
+        if (!this._quotaExceededKeys.has(STORAGE_KEYS.COURSES) && (!this.courses || this.courses.length === 0)) {
+            try {
+                const saved = localStorage.getItem(STORAGE_KEYS.COURSES);
+                if (saved !== null) {
+                    const parsed = JSON.parse(saved);
+                    if (Array.isArray(parsed)) {
+                        this.courses = parsed.filter(c => c && typeof c === 'object' && c.id);
+                    }
                 }
-            }
-        } catch (e) {}
+            } catch (e) {}
+        }
         return (this.courses || []).filter(c => c && typeof c === 'object' && c.id);
     }
 
@@ -496,7 +658,7 @@ class StoreManager {
             targetCourse = currentCourses[existingIndex];
         } else {
             targetCourse = {
-                id: courseData.id || ('course-' + now),
+                id: courseData.id || this.generateUniqueId('course'),
                 lessons: [],
                 ...courseData,
                 isTop: Boolean(courseData.isTop),
@@ -510,11 +672,7 @@ class StoreManager {
         this.deletedCourseIds.delete(targetCourse.id);
         this.courses = currentCourses.filter(c => c && typeof c === 'object' && c.id);
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.COURSES, JSON.stringify(this.courses));
-        } catch (e) {
-            console.error('LocalStorage saveCourse error:', e);
-        }
+        this.persistData(STORAGE_KEYS.COURSES, this.courses);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveCourseToCloud(targetCourse);
@@ -550,10 +708,8 @@ class StoreManager {
             delete this.progress[courseId];
         }
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.COURSES, JSON.stringify(this.courses));
-            localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(this.progress));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.COURSES, this.courses);
+        this.persistData(STORAGE_KEYS.PROGRESS, this.progress);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.deleteCourseFromCloud(courseId);
@@ -576,7 +732,7 @@ class StoreManager {
         const videoId = type === 'video' ? this.extractYoutubeId(lessonData.videoUrl || lessonData.videoId) : '';
 
         const lessonPayload = {
-            id: lessonData.id || ('les-' + Date.now()),
+            id: lessonData.id || this.generateUniqueId('les'),
             type: type,
             title: lessonData.title || 'Untitled Lesson',
             videoUrl: lessonData.videoUrl || '',
@@ -597,9 +753,7 @@ class StoreManager {
         course.updatedAt = Date.now();
         this.courses = currentCourses;
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.COURSES, JSON.stringify(this.courses));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.COURSES, this.courses);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveCourseToCloud(course);
@@ -609,6 +763,50 @@ class StoreManager {
             window.dispatchEvent(new CustomEvent('courses-updated'));
         }
         return lessonPayload;
+    }
+
+    saveLessonsBatch(courseId, lessonsArray) {
+        const currentCourses = this.getCourses();
+        const course = currentCourses.find(c => c.id === courseId);
+        if (!course || !Array.isArray(lessonsArray) || lessonsArray.length === 0) return 0;
+
+        if (!course.lessons) course.lessons = [];
+        const baseTs = Date.now();
+        let added = 0;
+
+        for (let i = 0; i < lessonsArray.length; i++) {
+            const item = lessonsArray[i];
+            if (!item) continue;
+            const type = item.type || 'video';
+            const videoId = type === 'video' ? this.extractYoutubeId(item.videoUrl || item.videoId) : '';
+            if (type === 'video' && !videoId) continue;
+            this._idSeq = (this._idSeq + 1) % 10000000;
+            course.lessons.push({
+                id: item.id || `les-${baseTs}-${this._idSeq}`,
+                type,
+                title: item.title || `Lesson ${course.lessons.length + 1}`,
+                videoUrl: item.videoUrl || (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ''),
+                videoId,
+                duration: item.duration || '10 mins',
+                description: item.description || '',
+                textContent: item.textContent || '',
+                examData: item.examData || null
+            });
+            added++;
+        }
+
+        course.updatedAt = Date.now();
+        this.courses = currentCourses;
+        this.persistData(STORAGE_KEYS.COURSES, this.courses);
+
+        if (typeof window !== 'undefined' && window.UseasFirebase && course.lessons.length <= 5000) {
+            window.UseasFirebase.saveCourseToCloud(course);
+        }
+
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('courses-updated'));
+        }
+        return added;
     }
 
     deleteLesson(courseId, lessonId) {
@@ -622,9 +820,7 @@ class StoreManager {
 
         this.toggleLessonComplete(courseId, lessonId, false);
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.COURSES, JSON.stringify(this.courses));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.COURSES, this.courses);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveCourseToCloud(course);
@@ -668,9 +864,7 @@ class StoreManager {
             }
         }
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(this.progress));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.PROGRESS, this.progress);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveProgressToCloud(key, this.progress[key]);
@@ -713,7 +907,11 @@ class StoreManager {
         }
 
         const totalLessons = course.lessons.length;
-        const validCompleted = (courseProgress.completedLessons || []).filter(id => course.lessons.some(l => l.id === id));
+        const lessonIdSet = new Set();
+        for (let i = 0; i < totalLessons; i++) {
+            if (course.lessons[i]) lessonIdSet.add(course.lessons[i].id);
+        }
+        const validCompleted = (courseProgress.completedLessons || []).filter(id => lessonIdSet.has(id));
         const completedCount = validCompleted.length;
         const percentage = Math.round((completedCount / totalLessons) * 100);
 
@@ -747,9 +945,7 @@ class StoreManager {
         this.progress[key].completedLessons = completed;
         this.progress[key].lastWatchedLessonId = lessonId;
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(this.progress));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.PROGRESS, this.progress);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveProgressToCloud(key, this.progress[key]);
@@ -770,9 +966,7 @@ class StoreManager {
             this.progress[key].lastWatchedLessonId = lessonId;
         }
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(this.progress));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.PROGRESS, this.progress);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveProgressToCloud(key, this.progress[key]);
@@ -798,9 +992,7 @@ class StoreManager {
         this.progress[key].timestamps[lessonId] = floorTime;
         this.progress[key].lastWatchedLessonId = lessonId;
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(this.progress));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.PROGRESS, this.progress);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveProgressToCloud(key, this.progress[key]);
@@ -830,9 +1022,7 @@ class StoreManager {
 
         this.progress[key].notes[lessonId] = typeof notesText === 'string' ? notesText : '';
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(this.progress));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.PROGRESS, this.progress);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveProgressToCloud(key, this.progress[key]);
@@ -851,10 +1041,12 @@ class StoreManager {
 
     // ==================== STUDENT AUTH METHODS ====================
     getStudents() {
-        try {
-            const saved = localStorage.getItem(STORAGE_KEYS.STUDENTS);
-            if (saved) this.students = JSON.parse(saved);
-        } catch (e) {}
+        if (!this._quotaExceededKeys.has(STORAGE_KEYS.STUDENTS) && (!this.students || this.students.length === 0)) {
+            try {
+                const saved = localStorage.getItem(STORAGE_KEYS.STUDENTS);
+                if (saved) this.students = JSON.parse(saved);
+            } catch (e) {}
+        }
         return this.students || [];
     }
 
@@ -895,10 +1087,8 @@ class StoreManager {
         this.students = allStudents;
         this.currentStudent = newStudent;
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(this.students));
-            localStorage.setItem(STORAGE_KEYS.CURRENT_STUDENT, JSON.stringify(newStudent));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.STUDENTS, this.students);
+        this.persistData(STORAGE_KEYS.CURRENT_STUDENT, newStudent);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveStudentToCloud(newStudent);
@@ -975,10 +1165,8 @@ class StoreManager {
 
         this.students = allStudents;
         this.currentStudent = found;
-        try {
-            localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(this.students));
-            localStorage.setItem(STORAGE_KEYS.CURRENT_STUDENT, JSON.stringify(found));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.STUDENTS, this.students);
+        this.persistData(STORAGE_KEYS.CURRENT_STUDENT, found);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveStudentToCloud(found);
@@ -1014,10 +1202,12 @@ class StoreManager {
 
     // ==================== COURSE REGISTRATION METHODS ====================
     getCourseRegistrations() {
-        try {
-            const saved = localStorage.getItem(STORAGE_KEYS.REGISTRATIONS);
-            if (saved) this.registrations = JSON.parse(saved);
-        } catch (e) {}
+        if (!this._quotaExceededKeys.has(STORAGE_KEYS.REGISTRATIONS) && (!this.registrations || this.registrations.length === 0)) {
+            try {
+                const saved = localStorage.getItem(STORAGE_KEYS.REGISTRATIONS);
+                if (saved) this.registrations = JSON.parse(saved);
+            } catch (e) {}
+        }
         return this.registrations || [];
     }
 
@@ -1062,9 +1252,7 @@ class StoreManager {
 
         this.registrations = allRegs;
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.REGISTRATIONS, JSON.stringify(this.registrations));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.REGISTRATIONS, this.registrations);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.saveRegistrationToCloud(newReg);
@@ -1104,11 +1292,9 @@ class StoreManager {
         this.progress = {};
         this.registrations = [];
 
-        try {
-            localStorage.setItem(STORAGE_KEYS.COURSES, JSON.stringify([]));
-            localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify({}));
-            localStorage.setItem(STORAGE_KEYS.REGISTRATIONS, JSON.stringify([]));
-        } catch (e) {}
+        this.persistData(STORAGE_KEYS.COURSES, []);
+        this.persistData(STORAGE_KEYS.PROGRESS, {});
+        this.persistData(STORAGE_KEYS.REGISTRATIONS, []);
 
         if (typeof window !== 'undefined' && window.UseasFirebase) {
             window.UseasFirebase.resetCoursesInCloud();
@@ -1126,4 +1312,157 @@ class StoreManager {
 
 if (typeof window !== 'undefined') {
     window.UseasStore = new StoreManager();
+
+    window.UseasUtils = {
+        escapeHtml(str) {
+            return String(str == null ? '' : str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        },
+
+        compressImageFile(file, maxWidth = 800, maxHeight = 600, quality = 0.8) {
+            return new Promise((resolve, reject) => {
+                if (!file) return reject(new Error('No file'));
+                const reader = new FileReader();
+                reader.onerror = () => reject(new Error('Could not read file'));
+                reader.onload = (ev) => {
+                    const img = new Image();
+                    img.onerror = () => resolve(ev.target.result);
+                    img.onload = () => {
+                        let w = img.width || maxWidth;
+                        let h = img.height || maxHeight;
+                        const scale = Math.min(1, maxWidth / w, maxHeight / h);
+                        w = Math.max(1, Math.round(w * scale));
+                        h = Math.max(1, Math.round(h * scale));
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        if (!ctx) return resolve(ev.target.result);
+                        ctx.drawImage(img, 0, 0, w, h);
+                        try {
+                            resolve(canvas.toDataURL('image/jpeg', quality));
+                        } catch (e) {
+                            resolve(ev.target.result);
+                        }
+                    };
+                    img.src = ev.target.result;
+                };
+                reader.readAsDataURL(file);
+            });
+        },
+
+        /**
+         * High-scale virtual scroller supporting up to 1,000,000+ rows smoothly at 60fps.
+         * Scales virtual track height below browser max (~4,000,000px) so scrollbar drag
+         * and wheel scrolling remain smooth at any list length.
+         */
+        createVirtualList({ container, totalCount, rowHeight = 68, overscan = 6, renderRow, onRowsRendered }) {
+            if (!container) return null;
+            const MAX_DOM_HEIGHT = 4000000;
+            let count = Math.max(0, totalCount | 0);
+            let rafId = null;
+            let destroyed = false;
+
+            const inner = document.createElement('div');
+            inner.className = 'virtual-scroll-spacer';
+            inner.style.position = 'relative';
+            inner.style.width = '100%';
+
+            const viewport = document.createElement('div');
+            viewport.className = 'virtual-scroll-viewport';
+            viewport.style.position = 'absolute';
+            viewport.style.left = '0';
+            viewport.style.right = '0';
+            viewport.style.top = '0';
+            viewport.style.willChange = 'transform';
+
+            inner.appendChild(viewport);
+            container.innerHTML = '';
+            container.appendChild(inner);
+
+            function getMetrics() {
+                const rawTotalHeight = count * rowHeight;
+                const trackHeight = Math.min(rawTotalHeight, MAX_DOM_HEIGHT);
+                const clientH = container.clientHeight || 420;
+                const maxScroll = Math.max(1, trackHeight - clientH);
+                const maxRealScroll = Math.max(0, rawTotalHeight - clientH);
+                return { rawTotalHeight, trackHeight, clientH, maxScroll, maxRealScroll };
+            }
+
+            function renderNow() {
+                rafId = null;
+                if (destroyed) return;
+                const { trackHeight, clientH, maxScroll, maxRealScroll } = getMetrics();
+                inner.style.height = trackHeight + 'px';
+
+                if (count === 0) {
+                    viewport.innerHTML = '';
+                    if (onRowsRendered) onRowsRendered(0, 0);
+                    return;
+                }
+
+                const scrollTop = Math.max(0, Math.min(container.scrollTop, maxScroll));
+                const progress = maxScroll > 0 ? (scrollTop / maxScroll) : 0;
+                const virtualTop = progress * maxRealScroll;
+
+                const startIdx = Math.max(0, Math.floor(virtualTop / rowHeight) - overscan);
+                const visibleCount = Math.ceil(clientH / rowHeight) + overscan * 2;
+                const endIdx = Math.min(count, startIdx + visibleCount);
+
+                const offsetWithinTrack = scrollTop - (virtualTop - startIdx * rowHeight);
+                viewport.style.transform = `translate3d(0, ${Math.max(0, Math.round(offsetWithinTrack))}px, 0)`;
+
+                let html = '';
+                for (let i = startIdx; i < endIdx; i++) {
+                    html += renderRow(i);
+                }
+                viewport.innerHTML = html;
+                if (onRowsRendered) onRowsRendered(startIdx, endIdx);
+            }
+
+            function scheduleRender() {
+                if (destroyed || rafId !== null) return;
+                rafId = requestAnimationFrame(renderNow);
+            }
+
+            const onScroll = () => scheduleRender();
+            container.addEventListener('scroll', onScroll, { passive: true });
+            const onResize = () => scheduleRender();
+            window.addEventListener('resize', onResize, { passive: true });
+
+            renderNow();
+
+            return {
+                update(newCount) {
+                    count = Math.max(0, newCount | 0);
+                    renderNow();
+                },
+                scrollToIndex(index) {
+                    const clamped = Math.max(0, Math.min(count - 1, index | 0));
+                    const { maxScroll, maxRealScroll } = getMetrics();
+                    if (maxRealScroll <= 0) {
+                        container.scrollTop = 0;
+                    } else {
+                        const targetRealTop = clamped * rowHeight;
+                        const ratio = Math.min(1, targetRealTop / maxRealScroll);
+                        container.scrollTop = Math.round(ratio * maxScroll);
+                    }
+                    renderNow();
+                },
+                refresh() {
+                    renderNow();
+                },
+                destroy() {
+                    destroyed = true;
+                    if (rafId !== null) cancelAnimationFrame(rafId);
+                    container.removeEventListener('scroll', onScroll);
+                    window.removeEventListener('resize', onResize);
+                }
+            };
+        }
+    };
 }
