@@ -1757,7 +1757,7 @@ document.addEventListener('DOMContentLoaded', () => {
         activeCourse = course;
 
         if (!course.lessons || course.lessons.length === 0) {
-            alert('This course does not have any YouTube videos added yet.');
+            showToast('This course does not have any YouTube videos added yet.', 'warning');
             return;
         }
 
@@ -1779,6 +1779,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (sidebarLessonSearch) sidebarLessonSearch.value = '';
         if (sidebarLessonJump) sidebarLessonJump.value = '';
 
+        if (lessonsList) lessonsList.scrollTop = 0;
         loadLesson(activeLesson.id);
         renderLessonsPlaylist(true);
     }

@@ -117,6 +117,33 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function refreshAdminAuthStatus() {
         try {
+            const headers = {};
+            const existingToken = window.UseasStore ? window.UseasStore.getAdminToken() : '';
+            if (existingToken) headers.Authorization = 'Bearer ' + existingToken;
+
+            const verifyResp = await fetch('/api/admin/verify', {
+                cache: 'no-store',
+                credentials: 'same-origin',
+                headers
+            });
+            if (verifyResp.ok) {
+                const verifyData = await verifyResp.json().catch(() => ({}));
+                if (verifyData && verifyData.valid && verifyData.token && window.UseasStore) {
+                    window.UseasStore.setAdminToken(verifyData.token);
+                    if (verifyData.profile) {
+                        window.UseasStore.updateAdminProfile(verifyData.profile);
+                    }
+                    checkAdminSession();
+                    renderAdminDashboard();
+                    renderAdminRegistrations();
+                }
+            } else if (existingToken && window.UseasStore) {
+                window.UseasStore.logoutAdmin();
+                checkAdminSession();
+            }
+        } catch (err) {}
+
+        try {
             const resp = await fetch('/api/admin/status', { cache: 'no-store' });
             if (!resp.ok) return;
             const status = await resp.json();
@@ -213,12 +240,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (adminLogoutBtn) {
             adminLogoutBtn.addEventListener('click', () => {
                 const token = window.UseasStore.getAdminToken();
-                if (token) {
-                    fetch('/api/admin/logout', {
-                        method: 'POST',
-                        headers: { 'Authorization': 'Bearer ' + token }
-                    }).catch(() => {});
-                }
+                fetch('/api/admin/logout', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        'X-Requested-With': 'UseasAdmin',
+                        ...(token ? { 'Authorization': 'Bearer ' + token } : {})
+                    }
+                }).catch(() => {});
                 window.UseasStore.logoutAdmin();
                 checkAdminSession();
                 refreshAdminAuthStatus();
@@ -538,9 +567,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 try {
                     const resp = await fetch('/api/admin/profile', {
                         method: 'POST',
+                        credentials: 'same-origin',
                         headers: {
                             'Content-Type': 'application/json',
-                            'Authorization': 'Bearer ' + token
+                            'X-Requested-With': 'UseasAdmin',
+                            ...(token ? { 'Authorization': 'Bearer ' + token } : {})
                         },
                         body: JSON.stringify({
                             email: newEmail,
@@ -588,13 +619,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (resetDemoBtn) {
+            let resetConfirmTimer = null;
             resetDemoBtn.addEventListener('click', () => {
-                if (confirm('Are you sure you want to clear all courses?')) {
-                    window.UseasStore.resetToDefault();
-                    renderAdminDashboard();
-                    renderAdminRegistrations();
-                    showToast('All courses cleared.', 'danger');
+                if (resetDemoBtn.dataset.confirmReset !== 'true') {
+                    resetDemoBtn.dataset.confirmReset = 'true';
+                    resetDemoBtn.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Click Again to Confirm';
+                    showToast('Click "Confirm" within 4 seconds to clear all courses.', 'warning');
+                    clearTimeout(resetConfirmTimer);
+                    resetConfirmTimer = setTimeout(() => {
+                        resetDemoBtn.dataset.confirmReset = 'false';
+                        resetDemoBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i> Clear All Courses';
+                    }, 4000);
+                    return;
                 }
+                clearTimeout(resetConfirmTimer);
+                resetDemoBtn.dataset.confirmReset = 'false';
+                resetDemoBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i> Clear All Courses';
+                window.UseasStore.resetToDefault();
+                renderAdminDashboard();
+                renderAdminRegistrations();
+                showToast('All courses cleared.', 'danger');
             });
         }
 
@@ -826,9 +870,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 window.UseasStore.logoutStudent();
                             } else if (prevCurrent.sucCode !== (s.sucCode || sucCode)) {
                                 window.UseasStore.currentStudent = prevCurrent;
-                                try {
-                                    localStorage.setItem('useas_current_student_v1', JSON.stringify(prevCurrent));
-                                } catch (err) {}
+                                window.UseasStore.persistData('useas_current_student_v1', prevCurrent);
                             }
                             renderAdminRegistrations();
                         }
@@ -923,7 +965,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const deleteBtn = e.target.closest('.delete-course-btn');
                 if (deleteBtn) {
                     const courseId = deleteBtn.getAttribute('data-id');
-                    handleCourseDelete(courseId);
+                    handleCourseDelete(courseId, deleteBtn);
                     return;
                 }
             });
@@ -1222,15 +1264,38 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function handleCourseDelete(courseId) {
+    let pendingCourseDeleteId = null;
+    let pendingCourseDeleteTimer = null;
+
+    function handleCourseDelete(courseId, triggerBtn = null) {
         const course = window.UseasStore.getCourseById(courseId);
         if (!course) return;
 
-        if (confirm(`Are you sure you want to delete "${course.title}"? This cannot be undone.`)) {
-            window.UseasStore.deleteCourse(courseId);
-            renderAdminDashboard();
-            showToast('Course deleted.', 'danger');
+        if (pendingCourseDeleteId !== courseId) {
+            pendingCourseDeleteId = courseId;
+            if (triggerBtn) {
+                triggerBtn.dataset.confirmDelete = 'true';
+                triggerBtn.innerHTML = '<i class="fa-solid fa-check"></i>';
+                triggerBtn.title = 'Click again within 4s to confirm delete';
+            }
+            showToast(`Click delete again on "${course.title}" within 4s to confirm.`, 'warning');
+            clearTimeout(pendingCourseDeleteTimer);
+            pendingCourseDeleteTimer = setTimeout(() => {
+                pendingCourseDeleteId = null;
+                if (triggerBtn && triggerBtn.isConnected) {
+                    triggerBtn.dataset.confirmDelete = 'false';
+                    triggerBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i>';
+                    triggerBtn.title = 'Delete Course';
+                }
+            }, 4000);
+            return;
         }
+
+        clearTimeout(pendingCourseDeleteTimer);
+        pendingCourseDeleteId = null;
+        window.UseasStore.deleteCourse(courseId);
+        renderAdminDashboard();
+        showToast('Course deleted.', 'danger');
     }
 
     let currentLessonType = 'video';
@@ -1382,7 +1447,13 @@ document.addEventListener('DOMContentLoaded', () => {
                         url = rawLine;
                     }
                 } else {
-                    url = rawLine;
+                    const wsUrlMatch = rawLine.match(/^(.*?)\s+(https?:\/\/\S*(?:youtu\.be|youtube\.com)\S+)$/i);
+                    if (wsUrlMatch) {
+                        title = wsUrlMatch[1].trim();
+                        url = wsUrlMatch[2].trim();
+                    } else {
+                        url = rawLine;
+                    }
                 }
 
                 const videoId = extractId(url);
@@ -1669,9 +1740,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div class="admin-lesson-vrow">
                     <div class="admin-lesson-step">#${idx + 1}</div>
                     <div class="admin-lesson-title-cell" title="${esc(les.title)}">${esc(les.title)}</div>
-                    <div>${typeBadge}</div>
-                    <div>${detailsHtml}</div>
-                    <div style="font-size:0.8rem; color:var(--text-muted); white-space:nowrap;">${esc(les.duration || 'N/A')}</div>
+                    <div class="vrow-hide-sm">${typeBadge}</div>
+                    <div class="vrow-hide-sm">${detailsHtml}</div>
+                    <div class="vrow-hide-sm" style="font-size:0.8rem; color:var(--text-muted); white-space:nowrap;">${esc(les.duration || 'N/A')}</div>
                     <div style="display:flex; gap:0.3rem; justify-content:flex-end;">
                         <button type="button" class="btn btn-secondary btn-sm edit-lesson-btn" data-lesson-id="${esc(les.id)}" title="Edit Lesson Step">
                             <i class="fa-solid fa-pen"></i>

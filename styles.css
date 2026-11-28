@@ -1918,7 +1918,7 @@ button, input, select, textarea {
     height: 60px;
     padding: 0 0.9rem;
     display: grid;
-    grid-template-columns: 78px minmax(0, 1fr) 96px 110px 84px;
+    grid-template-columns: 72px minmax(0, 1fr) 88px 132px 76px 84px;
     align-items: center;
     gap: 0.65rem;
     border-bottom: 1px solid #f1f5f9;
@@ -1929,12 +1929,14 @@ button, input, select, textarea {
     background: #f8fafc;
 }
 
-.admin-lesson-vtitle {
+.admin-lesson-vtitle,
+.admin-lesson-title-cell {
     font-weight: 700;
     color: var(--text-main);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
 }
 
 .admin-bulk-box {
@@ -1947,7 +1949,7 @@ button, input, select, textarea {
 
 @media (max-width: 720px) {
     .admin-lesson-vrow {
-        grid-template-columns: 62px minmax(0, 1fr) 80px;
+        grid-template-columns: 58px minmax(0, 1fr) 84px;
     }
     .admin-lesson-vrow .vrow-hide-sm {
         display: none;

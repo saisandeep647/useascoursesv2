@@ -9,6 +9,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(express.json({ limit: '6mb' }));
 
@@ -106,16 +107,80 @@ function verifyAdminSessionToken(token) {
   }
 }
 
+function parseCookies(req) {
+  const header = String(req.headers.cookie || '');
+  const cookies = {};
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      cookies[key] = decodeURIComponent(val);
+    } catch (e) {
+      cookies[key] = val;
+    }
+  }
+  return cookies;
+}
+
+function setAdminSessionCookie(res, token) {
+  res.cookie('useas_admin', token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    path: '/',
+    maxAge: 12 * 60 * 60 * 1000
+  });
+}
+
+function clearAdminSessionCookie(res) {
+  res.clearCookie('useas_admin', {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    path: '/'
+  });
+}
+
+function verifyMutationCsrf(req) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
+  if (String(req.headers['x-requested-with'] || '') === 'UseasAdmin') return true;
+  const origin = String(req.headers.origin || '');
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!origin || !expectedHost) return false;
+  try {
+    return new URL(origin).host === expectedHost;
+  } catch (e) {
+    return false;
+  }
+}
+
 function requireAdminAuth(req, res, next) {
   const authHeader = String(req.headers.authorization || '');
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  const token = match ? match[1].trim() : '';
-  const payload = verifyAdminSessionToken(token);
-  if (!payload) {
+  const bearerToken = match ? match[1].trim() : '';
+  if (bearerToken) {
+    const payload = verifyAdminSessionToken(bearerToken);
+    if (!payload) {
+      return res.status(401).json({ success: false, error: 'Unauthorized Access. Please sign in as administrator.' });
+    }
+    req.adminToken = bearerToken;
+    req.adminSession = payload;
+    return next();
+  }
+
+  const cookies = parseCookies(req);
+  const cookieToken = cookies.useas_admin || '';
+  const cookiePayload = verifyAdminSessionToken(cookieToken);
+  if (!cookiePayload || !verifyMutationCsrf(req)) {
     return res.status(401).json({ success: false, error: 'Unauthorized Access. Please sign in as administrator.' });
   }
-  req.adminToken = token;
-  req.adminSession = payload;
+  req.adminToken = cookieToken;
+  req.adminSession = cookiePayload;
   return next();
 }
 
@@ -152,7 +217,7 @@ function sendUnauthorized(res, preferHtml = false) {
   return res.status(403).json({ status: 'error', message: 'Unauthorized Access' });
 }
 
-function signAssetToken(assetId, ttlMs = 90 * 1000) {
+function signAssetToken(assetId, ttlMs = 6 * 60 * 60 * 1000) {
   const exp = Date.now() + ttlMs;
   const data = `${assetId}:${exp}`;
   const sig = crypto.createHmac('sha256', ASSET_SIGNING_KEY).update(data).digest('base64url');
@@ -283,6 +348,20 @@ app.get('/api/admin/status', (req, res) => {
   });
 });
 
+app.get('/api/admin/verify', requireAdminAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const record = readAdminAuthRecord();
+  return res.json({
+    valid: true,
+    token: req.adminToken,
+    profile: {
+      email: (record && record.email) || DEFAULT_ADMIN_EMAIL,
+      name: (record && record.name) || DEFAULT_ADMIN_NAME,
+      photo: (record && record.photo) || ''
+    }
+  });
+});
+
 app.post('/api/admin/claim', (req, res) => {
   const envPass = getEnvAdminPassword();
   const existing = readAdminAuthRecord();
@@ -317,6 +396,7 @@ app.post('/api/admin/claim', (req, res) => {
   writeAdminAuthRecord(record);
 
   const token = signAdminSessionToken(email);
+  setAdminSessionCookie(res, token);
   return res.json({
     success: true,
     token,
@@ -353,6 +433,7 @@ app.post('/api/admin/login', (req, res) => {
   }
 
   const token = signAdminSessionToken(expectedEmail);
+  setAdminSessionCookie(res, token);
   return res.json({
     success: true,
     token,
@@ -418,6 +499,7 @@ app.post('/api/admin/logout', requireAdminAuth, (req, res) => {
     activeTokens.delete(req.adminToken);
     revokedTokens.add(req.adminToken);
   }
+  clearAdminSessionCookie(res);
   return res.json({ success: true });
 });
 

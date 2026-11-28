@@ -10,7 +10,6 @@ const STORAGE_KEYS = {
     CURRENT_STUDENT: 'useas_current_student_v1',
     REGISTRATIONS: 'useas_registrations_v1',
     ADMIN_PROFILE: 'useas_admin_profile_v1',
-    ADMIN_SESSION: 'useas_admin_session_v1',
     SITE_SETTINGS: 'useas_site_settings_v1'
 };
 
@@ -286,15 +285,17 @@ class StoreManager {
             let studentsChanged = false;
             let regsChanged = false;
 
-            if (Array.isArray(idbCourses) && idbCourses.length > 0) {
+            if (Array.isArray(idbCourses)) {
                 const valid = idbCourses.filter(c => c && typeof c === 'object' && c.id);
-                // Prefer IndexedDB when it holds more courses/lessons or localStorage exceeded quota
                 const idbLessonsTotal = valid.reduce((sum, c) => sum + (Array.isArray(c.lessons) ? c.lessons.length : 0), 0);
                 const memLessonsTotal = this.courses.reduce((sum, c) => sum + (Array.isArray(c.lessons) ? c.lessons.length : 0), 0);
-                if (this._quotaExceededKeys.has(STORAGE_KEYS.COURSES) || valid.length > this.courses.length || idbLessonsTotal > memLessonsTotal) {
+                if (!this._coursesFromLocalStorage || this._quotaExceededKeys.has(STORAGE_KEYS.COURSES) || valid.length > this.courses.length || idbLessonsTotal > memLessonsTotal) {
                     this.courses = valid;
                     coursesChanged = true;
                 }
+            } else if (!this._coursesFromLocalStorage && this.courses.length > 0) {
+                // Truly first run with empty IndexedDB and empty localStorage
+                this.persistData(STORAGE_KEYS.COURSES, this.courses);
             }
 
             if (idbProgress && typeof idbProgress === 'object' && Object.keys(idbProgress).length > Object.keys(this.progress).length) {
@@ -326,7 +327,14 @@ class StoreManager {
     }
 
     initStore() {
+        this._coursesFromLocalStorage = false;
         try {
+            try {
+                this._adminBearerToken = sessionStorage.getItem(STORAGE_KEYS.ADMIN_SESSION) || '';
+            } catch (err) {
+                this._adminBearerToken = '';
+            }
+
             const savedSettings = localStorage.getItem(STORAGE_KEYS.SITE_SETTINGS);
             if (savedSettings) {
                 this.siteSettings = { ...DEFAULT_SITE_SETTINGS, ...JSON.parse(savedSettings) };
@@ -349,6 +357,7 @@ class StoreManager {
 
             const savedCourses = localStorage.getItem(STORAGE_KEYS.COURSES);
             if (savedCourses !== null) {
+                this._coursesFromLocalStorage = true;
                 const parsed = JSON.parse(savedCourses);
                 const defaultThumbMap = new Map(DEFAULT_COURSES.map(dc => [dc.id, dc.thumbnail]));
                 this.courses = Array.isArray(parsed)
@@ -362,8 +371,8 @@ class StoreManager {
                         })
                     : [];
             } else {
+                // Keep defaults in memory until hydrateFromIndexedDB checks if large data exists in IndexedDB
                 this.courses = [...DEFAULT_COURSES];
-                this.persistData(STORAGE_KEYS.COURSES, this.courses);
             }
 
             const savedProgress = localStorage.getItem(STORAGE_KEYS.PROGRESS);
@@ -427,7 +436,7 @@ class StoreManager {
                     });
 
                     this.courses = Array.from(mergedMap.values());
-                    localStorage.setItem(STORAGE_KEYS.COURSES, JSON.stringify(this.courses));
+                    this.persistData(STORAGE_KEYS.COURSES, this.courses);
                 }
 
                 window.dispatchEvent(new CustomEvent('courses-updated'));
@@ -436,7 +445,7 @@ class StoreManager {
             window.UseasFirebase.listenProgress((cloudProgress) => {
                 if (cloudProgress && typeof cloudProgress === 'object') {
                     this.progress = { ...this.progress, ...cloudProgress };
-                    localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(this.progress));
+                    this.persistData(STORAGE_KEYS.PROGRESS, this.progress);
                     window.dispatchEvent(new CustomEvent('progress-updated'));
                 }
             });
@@ -449,7 +458,7 @@ class StoreManager {
                         this.getStudents().forEach(s => mergedMap.set(s.id || s.sucCode, s));
                         validStudents.forEach(s => mergedMap.set(s.id || s.sucCode, s));
                         this.students = Array.from(mergedMap.values());
-                        localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(this.students));
+                        this.persistData(STORAGE_KEYS.STUDENTS, this.students);
 
                         if (this.currentStudent) {
                             const updated = this.students.find(s =>
@@ -458,7 +467,7 @@ class StoreManager {
                             );
                             if (updated) {
                                 this.currentStudent = updated;
-                                localStorage.setItem(STORAGE_KEYS.CURRENT_STUDENT, JSON.stringify(updated));
+                                this.persistData(STORAGE_KEYS.CURRENT_STUDENT, updated);
                             }
                         }
                         window.dispatchEvent(new CustomEvent('student-auth-changed'));
@@ -475,7 +484,7 @@ class StoreManager {
                     this.getCourseRegistrations().forEach(r => mergedMap.set(r.id || `${r.courseId}_${r.sucCode}`, r));
                     validRegs.forEach(r => mergedMap.set(r.id || `${r.courseId}_${r.sucCode}`, r));
                     this.registrations = Array.from(mergedMap.values());
-                    localStorage.setItem(STORAGE_KEYS.REGISTRATIONS, JSON.stringify(this.registrations));
+                    this.persistData(STORAGE_KEYS.REGISTRATIONS, this.registrations);
                     window.dispatchEvent(new CustomEvent('registrations-updated'));
                 } else if (this.getCourseRegistrations().length > 0) {
                     window.UseasFirebase.syncRegistrationsToCloud(this.getCourseRegistrations());
@@ -564,14 +573,11 @@ class StoreManager {
     }
 
     isAdminAuthenticated() {
-        return Boolean(this._adminBearerToken);
+        return Boolean(this.getAdminToken());
     }
 
     logoutAdmin() {
         this._adminBearerToken = '';
-        try {
-            sessionStorage.removeItem(STORAGE_KEYS.ADMIN_SESSION);
-        } catch (e) {}
     }
 
     updateAdminProfile(updates) {
@@ -1268,10 +1274,8 @@ class StoreManager {
             if (sIdx >= 0) {
                 allStudents[sIdx] = currentStudent;
                 this.students = allStudents;
-                try {
-                    localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(this.students));
-                    localStorage.setItem(STORAGE_KEYS.CURRENT_STUDENT, JSON.stringify(currentStudent));
-                } catch (e) {}
+                this.persistData(STORAGE_KEYS.STUDENTS, this.students);
+                this.persistData(STORAGE_KEYS.CURRENT_STUDENT, currentStudent);
 
                 if (typeof window !== 'undefined' && window.UseasFirebase) {
                     window.UseasFirebase.saveStudentToCloud(currentStudent);
@@ -1414,7 +1418,7 @@ if (typeof window !== 'undefined') {
                 const endIdx = Math.min(count, startIdx + visibleCount);
 
                 const offsetWithinTrack = scrollTop - (virtualTop - startIdx * rowHeight);
-                viewport.style.transform = `translate3d(0, ${Math.max(0, Math.round(offsetWithinTrack))}px, 0)`;
+                viewport.style.transform = `translate3d(0, ${Math.round(offsetWithinTrack)}px, 0)`;
 
                 let html = '';
                 for (let i = startIdx; i < endIdx; i++) {
@@ -1439,6 +1443,12 @@ if (typeof window !== 'undefined') {
             return {
                 update(newCount) {
                     count = Math.max(0, newCount | 0);
+                    const { maxScroll } = getMetrics();
+                    if (count === 0) {
+                        container.scrollTop = 0;
+                    } else if (container.scrollTop > maxScroll) {
+                        container.scrollTop = maxScroll;
+                    }
                     renderNow();
                 },
                 scrollToIndex(index) {
